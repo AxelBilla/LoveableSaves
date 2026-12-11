@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 
@@ -11,8 +12,14 @@ namespace LoveableSaves {
 
     [AttributeUsage(AttributeTargets.All, Inherited = true)]
     public class Saveable : Attribute {
-        public Saveable() {
+        public Saveable(bool is_optional = false)
+        {
+            this.is_optional = is_optional;
         }
+
+        private bool is_optional = false;
+        public bool IsOptional { get => is_optional; }
+
 
         private static List<MemberInfo> GetSaved(Type type) {
             List<MemberInfo> saved_fields = new List<MemberInfo>();
@@ -40,28 +47,40 @@ namespace LoveableSaves {
 
             string file = "";
 
+            // "private protected" fields technically create a new field of the same name, so we have to ignore them.
+            HashSet<string> fields = new HashSet<string>();
+            
             if (additional_fields.Length == 0 && obj is ISave) additional_fields = ((ISave)obj).ToSave();
             foreach (string field_name in additional_fields) {
+                if (fields.Contains(field_name)) continue;
+                
                 try {
                     (MemberInfo info, object obj) member = TryGetFullNameMember(obj, field_name);
                     string formated_value = Sanitize.Field(member.info.GetValue(member.obj));
 
                     file += Wrap(field_name) + " : " + formated_value + ((field_name == additional_fields[additional_fields.Length - 1] && saved_fields.Count == 0) ? "\n": ",\n");
+                    fields.Add(field_name);
                 } catch {
                     throw Errors.InvalidField(field_name, obj);
                 }
             }
-            foreach (MemberInfo field in saved_fields) {
+            foreach (MemberInfo field in saved_fields)
+            {
+                if (fields.Contains(field.Name)) continue;
                 try {
                     object field_value = field.GetValue(obj);
                     string formated_value = Sanitize.Field(field_value);
 
                     file += Wrap(field.Name) + " : " + formated_value + ((field != saved_fields[saved_fields.Count - 1]) ? ",\n": "\n");
-                } catch {
-                    throw Errors.InvalidField(field.Name, obj);
+                    fields.Add(field.Name);
+                } catch
+                {
+                    if (((Saveable)Attribute.GetCustomAttribute(field, typeof(Saveable))).IsOptional) continue;
+                    else throw Errors.InvalidField(field.Name, obj);
                 }
-            }
-
+            } 
+            
+            if(file.Length>=2 && file[file.Length-2] == ',') file = file.Remove(file.Length-2, 1);
             return (file != "") ? Wrap(file, "{\n", "}") : obj?.ToString();
         }
 
@@ -186,7 +205,7 @@ namespace LoveableSaves {
             else if (value == "NULL") return null;
             else {
                 try {
-                    if (Implementation.Has(member_type)) {
+                    if (Implementation.HasDeserialization(member_type)) {
                         return Implementation.Deserialize(member_type, value);
                     }
                     else if (member_type.IsGenericType && typeof(IList).IsAssignableFrom(member_type.GetGenericTypeDefinition())) {
@@ -268,7 +287,7 @@ namespace LoveableSaves {
 
         }
 
-        private static string Wrap(string text, string wrapper = "\"") {
+        public static string Wrap(string text, string wrapper = "\"") {
             if (wrapper == "`") {
                 text = Sanitize.Escape(text);
                 text = Sanitize.Newline(text);
@@ -292,7 +311,7 @@ namespace LoveableSaves {
                 if (content == null) {
                     formated_value = "null";
                 }
-                else if (Implementation.Has(content.GetType())) {
+                else if (Implementation.HasSerialization(content.GetType())) {
                     return Implementation.Serialize(content.GetType(), content);
                 }
                 else {
@@ -382,7 +401,7 @@ namespace LoveableSaves {
         public static class Implementation {
             private static Dictionary<Type, (Func<object, string> serialize, Func<string, object> deserialize)> CustomTypeImplementation = new Dictionary<Type, (Func<object, string>, Func<string, object>)>();
 
-            public static void Set<T>(Func<object, string> serialization, Func<string, object> deserialization) {
+            public static void Set<T>(Func<object, string> serialization = null, Func<string, object> deserialization = null) {
                 CustomTypeImplementation[typeof(T)] = (serialization, deserialization);
             }
 
@@ -396,6 +415,15 @@ namespace LoveableSaves {
                 if (CustomTypeImplementation.Count <= 0) LoveableSaves.Types.Set();
 
                 return CustomTypeImplementation.ContainsKey(type);
+            }
+
+            public static bool HasDeserialization(Type type)
+            {
+                return Has(type) && (CustomTypeImplementation[type].deserialize != null);
+            }
+            public static bool HasSerialization(Type type)
+            {
+                return Has(type) && (CustomTypeImplementation[type].serialize != null);
             }
 
             public static string Serialize(Type type, object value) {
